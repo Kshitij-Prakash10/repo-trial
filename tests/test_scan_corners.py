@@ -329,3 +329,15 @@ def test_to_rgb8_values():
     assert to_rgb8(Image.fromarray(np.full((4, 4), 40000, np.int32))).getpixel((0, 0)) == (156, 156, 156)
     assert to_rgb8(Image.fromarray(np.full((4, 4), 0.5, np.float32))).getpixel((0, 0)) == (128, 128, 128)
     assert to_rgb8(Image.new("CMYK", (4, 4), (0, 0, 0, 0))).getpixel((0, 0)) == (255, 255, 255)
+
+
+def test_a_decompression_bomb_is_too_many_pixels(monkeypatch):
+    """11000 x 11000 is under MAX_SIDE, but above Pillow's own limit, which trips while the header is read:
+    the answer names the size, not "not readable"."""
+    app = Flask(__name__)
+    app.register_blueprint(scan_bp)
+    buf = io.BytesIO()
+    Image.new("1", (11000, 11000), 1).save(buf, "PNG")
+    buf.seek(0)
+    r = app.test_client().post("/api/scan", data={"image": (buf, "p.png")}, content_type="multipart/form-data")
+    assert r.status_code == 400 and r.get_json()["error"] == "image has too many pixels"

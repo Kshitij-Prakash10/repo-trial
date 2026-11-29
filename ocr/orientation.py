@@ -15,10 +15,10 @@ import cv2
 import numpy as np
 import torch
 
-from ocr.common import ROOT
+from ocr.common import CKPT_DIR, ROOT  # noqa: F401  (ROOT: kept importable)
 
 ORIENT_ARCH = "mobilenet_v3_small_page_orientation"
-ORIENT_CKPT = os.path.join(ROOT, "checkpoints", "orientation_v1", "orientation.pt")
+ORIENT_CKPT = os.path.join(CKPT_DIR, "orientation_v1", "orientation.pt")
 SIZE = 512  # px, square input (the pretrained model's size)
 MEAN, STD = (0.694, 0.695, 0.693), (0.299, 0.296, 0.301)  # docTR's normalisation for this model
 DOCTR_CLASSES = [0, -90, 180, 90]  # docTR's output order, angles clockwise-positive: its -90 is our k=1

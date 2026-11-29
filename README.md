@@ -132,7 +132,11 @@ outside it); otherwise the whole image is read. Design notes and the reasons for
 
    `requirements-ocr-cpu.txt` is meant to do steps 1 and 2 in one command
    (`pip install -r requirements-ocr-cpu.txt`); it has not been tried on a clean machine yet, so the
-   two separate steps here are the safe route.
+   two separate steps here are the safe route. Both need download.pytorch.org: the CPU-only build
+   (`torch==2.15.0+cpu`) is published only there, not on PyPI, so where that host cannot be reached
+   (a firewall or proxy) both fail with "No matching distribution found". Then skip this step: step 2
+   installs the same version from PyPI. That build runs on the CPU as well (the GPU is never used),
+   but brings about 4 GB of CUDA packages with it.
 
 2. Install the OCR packages:
 
@@ -140,13 +144,33 @@ outside it); otherwise the whole image is read. Design notes and the reasons for
    pip install -r requirements-ocr.txt
    ```
 
-3. Download the docTR pretrained weights (about 60 MB, into `~/.cache/doctr`). This needs the
+3. Download the docTR pretrained weights (about 84 MB, into `~/.cache/doctr/models/`). This needs the
    internet once; after that everything runs offline. `ocr_scan.py` would also fetch them on its
    first run, but the server never does, so run this before using Read text in the app:
 
    ```bash
    python -c "from doctr.models import detection, recognition; detection.fast_base(pretrained=True); recognition.crnn_mobilenet_v3_large(pretrained=True)"
    ```
+
+   docTR downloads them from doctr-static.mindee.com. Where that host cannot be reached, the same
+   files are attached to docTR's GitHub releases; put them into `~/.cache/doctr/models/` under these
+   names (or into `$DOCTR_CACHE_DIR/models/`) and check them:
+
+   | File | Release download | SHA-256 |
+   |---|---|---|
+   | `fast_base-688a8b34.pt` (65.8 MB) | https://github.com/mindee/doctr/releases/download/v0.8.1/fast_base-688a8b34.pt | `688a8b3489e9f5d0290c476c6272ec3b18de3ee646c8a0dc158203b1a9c62ace` |
+   | `crnn_mobilenet_v3_large_pt-f5259ec2.pt` (18.2 MB) | https://github.com/mindee/doctr/releases/download/v0.3.1/crnn_mobilenet_v3_large_pt-f5259ec2.pt | `f5259ec2a2f4e9b006f9b986b29a8fbe210a3d82e4f98ac64c00cbef75692da0` |
+
+   ```bash
+   mkdir -p ~/.cache/doctr/models && cd ~/.cache/doctr/models
+   curl -LO https://github.com/mindee/doctr/releases/download/v0.8.1/fast_base-688a8b34.pt
+   curl -LO https://github.com/mindee/doctr/releases/download/v0.3.1/crnn_mobilenet_v3_large_pt-f5259ec2.pt
+   sha256sum fast_base-688a8b34.pt crnn_mobilenet_v3_large_pt-f5259ec2.pt   # compare with the table
+   ```
+
+   The detector's hash is also recorded in `checkpoints/printed_v1_frozen/MANIFEST.json`; the first
+   eight characters of each hash are part of the file name. The app only uses the recogniser file when
+   `models/ocr/rec_crnn_mobilenet_v3_large_ft.pt` is missing.
 
    Then start (or restart) `python server.py`; the Read text action becomes available.
 
@@ -166,9 +190,10 @@ turned by 90 or 180 degrees are not corrected and handwriting is read poorly. Bo
 python ocr_scan.py --image path.jpg --out result.json
 ```
 
-This writes `result.json` and `result.txt` (the plain text). Options: `--weights pretrained` (docTR
-weights without fine-tuning), `--no-scanner` (skip the page scanner stage), `--overlay boxes.png`
-(the page with the word boxes drawn).
+This writes `result.json` and `result.txt` (the plain text, next to the JSON with the extension
+replaced; an `--out` name ending in `.txt` is refused, as the text would overwrite it). Options:
+`--weights pretrained` (docTR weights without fine-tuning), `--no-scanner` (skip the page scanner
+stage), `--overlay boxes.png` (the page with the word boxes drawn, as 8-bit RGB whatever the input).
 
 The local server offers the same pipeline to the app (`ocr/api.py`). It uses `ocr.scan.Scanner`
 ("v2": orientation and handwriting; next section) when `transformers` is installed and the
@@ -185,8 +210,16 @@ the page-scanner stage, off by default because the app sends an already flattene
 always `printed` with v1) and `has_numbers` (the text holds a number or unit; added later, so older
 clients ignore it);
 `preprocessing` holds `quarter_turns`, `orientation_confidence`, `deskew_degrees`, `flip_check`,
-`deskew_requested` and `deskew_applied`. The models load on the first request (v2 takes about 1.3 GB
-of memory) and one page is read at a time. It answers 503 with a reason when the packages or weights
+`deskew_requested` and `deskew_applied` (true only when the page was actually straightened: v2, deskew
+asked for, and a non-zero `deskew_degrees`). Boxes and `page` refer to the page that was read: with v2
+that is the upload after it was turned upright (`quarter_turns` 1 or 3 swap its width and height) and,
+when `deskew_applied`, straightened, so they do not map 1:1 onto the uploaded image then. Each word's
+`line` is the index of its line in `lines` (null for a word whose line read as empty and was left
+out). The models load on the first request and one page is read at a time, always on one worker
+thread. With v2 the server takes about 1.5 GB of memory once loaded, up to about 2 GB while a page is
+read (measured over 30 requests with the repository's test pages, up to 2400 px). A file over 10 MB is
+answered with a JSON 413; only a request body over 32 MB is refused by waitress itself, with a
+plain-text 413 (`server.SERVER_MAX_BODY_BYTES`). It answers 503 with a reason when the packages or weights
 are missing; it never downloads anything. Fully transparent parts of PNG / WebP pages are put on
 white, pixels at least a quarter opaque keep their colour and fainter ones fade towards white (decided
 pixel by pixel, see docs/scanner.md), and 16-bit grey PNGs are scaled to 8 bits before reading (the
@@ -200,6 +233,7 @@ fine-tuned weights). Boxes are `[x0, y0, x1, y1]` in pixels.
 ### Download the data
 
 ```bash
+pip install -r requirements-data.txt   # huggingface_hub and pyarrow, for the download scripts only
 python scripts/download_data.py
 ```
 
@@ -264,6 +298,19 @@ text, confidences = scan("page.jpg")      # one confidence (0..1) per output lin
 result = Scanner().run(pil_image)         # lines with box, script, confidence, low_confidence, confirm_numbers, has_numbers
 ```
 
+Coordinates: every `box` (and each word's `source_quad`) is in pixels of the page that was read, which
+is `pil_image` after it was turned upright and, with deskew, straightened; `result["page"]` gives its
+size and `result["preprocessing"]` the turn and angle. They match `pil_image` only when
+`quarter_turns` is 0 and `deskew_degrees` is 0. A line that reads as empty is left out; its words stay
+in `words` with `line` set to None, and every other word's `line` is its line's index in `lines`.
+
+Model files: by default every model is loaded from this repository (`models/ocr/`, `checkpoints/`).
+`Scanner(model_root=...)` and `OcrPipeline.load(model_root=...)` take them from another folder with the
+same layout (`ocr.common.model_files` lists the paths), and the environment variable `OCR_MODEL_ROOT`
+sets that folder for the whole process, the server included. The page scanner's model is taken from
+`<folder>/models/` when it is there, else from the scanner package as before. `import ocr.pipeline`
+loads none of the scanner package; with the page-scanner stage off it needs only `scanner/convert.py`.
+
 `confirm_numbers` is true when the line went to the handwriting reader and any of its readings
 contains a digit, percentage or unit; when a unit in a printed line has no number of its own right
 before it ("Omeprazole mg", "Insulin glargine IZ Units": the number was probably lost); and for every line with a
@@ -317,14 +364,16 @@ sources and licences are in `data/DATASETS.md`.
 
 ### Setup
 
-After the OCR setup above (CPU-only), as a separate, second command: `requirements-handwriting.txt`
-pins `huggingface_hub` lower than `requirements-ocr.txt` does (transformers 4.57 needs
-`huggingface_hub` < 1.0), so it must be installed after that file, not together with it:
+After the OCR setup above (CPU-only), install `transformers` and its companions:
 
 ```bash
-pip install -r requirements-ocr.txt            # first (OCR setup above)
-pip install -r requirements-handwriting.txt    # then this; it replaces the huggingface_hub pin
+pip install -r requirements-handwriting.txt
 ```
+
+It can also go in the same command as the OCR packages (`pip install -r requirements-ocr.txt -r
+requirements-handwriting.txt`). The data download scripts' packages (`huggingface_hub`, `pyarrow`) are
+in `requirements-data.txt`, with the same `huggingface_hub` pin (transformers 4.57 needs < 1.0), so
+they install together with these too.
 
 The fine-tuned weights are in the repository (`checkpoints/orientation_v1/orientation.pt`,
 `checkpoints/scriptclf_v1/scriptclf.pt`, `checkpoints/handwriting_v1/`). With them and `transformers`
@@ -337,6 +386,7 @@ downloads anything.
 ### Retrain
 
 ```bash
+pip install -r requirements-data.txt   # once; also needed by ocr.train_hw to read the IAM lines
 python scripts/download_handwriting.py
 ```
 

@@ -654,3 +654,154 @@ def test_shipped_selection_keeps_a_blood_pressure_reading():
     assert scan.choose_reading("BP 13,9/96", 0.62, "BP 139/96", 0.91) == (True, "")
     assert scan.choose_reading("BP 139/96", 0.97, "BP 13,9/96", 0.60) == (False, "")
     assert "separator" not in open(scan.__file__).read().lower()
+
+
+# ---------------------------------------------------------------- empty lines, the default scanner, model paths
+
+def test_word_line_indices_follow_the_lines_left_after_empty_ones_are_dropped(monkeypatch):
+    """A line that reads as empty is dropped; the words' "line" must then point at the line's new place (and
+    be None for the dropped line's word), so words[i]["line"] is always a valid index into lines."""
+    from PIL import Image
+    from ocr import scan as S
+    page = np.full((300, 600, 3), 235, np.uint8)
+    printed = [("Ramipril 2.5 mg", 0.9, [20, 30, 400, 60]), ("", 0.2, [20, 100, 400, 140]),
+               ("call the bank", 0.9, [20, 200, 400, 240])]
+    sc = object.__new__(S.Scanner)
+    sc.ocr, sc.hw = _FakeOcr(page, printed), None
+    sc.orient, sc.do_deskew, sc.flip_check, sc.clf, sc.postcorrect = None, False, True, None, False
+    r = sc.run(Image.new("RGB", (600, 300), "white"))
+    assert [ln["text"] for ln in r["lines"]] == ["Ramipril 2.5 mg", "call the bank"]
+    assert [w["line"] for w in r["words"]] == [0, None, 1]
+    for i, ln in enumerate(r["lines"]):
+        assert all(r["words"][w]["line"] == i for w in ln["words"])
+
+
+def test_drop_empty_lines_keeps_words_without_a_line():
+    from ocr.scan import drop_empty_lines
+    words = [{"text": "a", "line": 0}, {"text": " ", "line": 1}, {"text": "b", "line": 2}, {"text": "c"}]
+    lines = [{"text": "a"}, {"text": " "}, {"text": "b"}]
+    assert drop_empty_lines(lines, words) == [{"text": "a"}, {"text": "b"}]
+    assert [w.get("line") for w in words] == [0, None, 1, None]
+
+
+@pytest.mark.parametrize("printed, p_conf, hw, h_conf, use_hw", [
+    ("Ramipril 2.5 mg", 0.40, "", 0.95, False),  # an empty handwriting reading never replaces a printed one
+    ("", 0.90, "Ramipril 2.5 mg", 0.30, True),  # an empty printed reading never keeps out a handwritten one
+    ("   ", 0.90, "call the bank", 0.30, True),
+    ("Ramipril 2.5 mg", 0.40, "Ramipril 25 mg", 0.95, True),  # both read: the more confident one, as before
+    ("Ramipril 2.5 mg", 0.96, "Ramipril 25 mg", 0.95, False),
+])
+def test_choose_reading_prefers_a_reading_over_an_empty_one(printed, p_conf, hw, h_conf, use_hw):
+    from ocr.scan import choose_reading
+    assert choose_reading(printed, p_conf, hw, h_conf) == (use_hw, "")
+
+
+def test_an_empty_printed_reading_still_keeps_a_rule_line():
+    """keep_printed comes first: a horizontal rule read as nothing does not become handwritten words."""
+    from ocr.scan import choose_reading
+    crop = np.full((40, 400, 3), 240, np.uint8)
+    crop[19:22, 10:390] = 20
+    use_hw, why = choose_reading("", 0.2, "sentence Valuable", 0.6, crop)
+    assert use_hw is False and why
+
+
+def test_scan_builds_the_default_scanner_once_across_threads(monkeypatch, tmp_path):
+    import threading
+    import time
+    from PIL import Image
+    from ocr import scan as S
+    built = []
+
+    class Fake:
+        def __init__(self):
+            built.append(1)
+            time.sleep(0.05)  # a slow load: other threads arrive meanwhile
+
+        def run(self, image):
+            return {"text": "x", "confidences": [1.0]}
+
+    monkeypatch.setattr(S, "Scanner", Fake)
+    monkeypatch.setattr(S, "_DEFAULT", None)
+    path = tmp_path / "p.png"
+    Image.new("RGB", (40, 30), "white").save(path)
+    threads = [threading.Thread(target=S.scan, args=(str(path),)) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(built) == 1
+
+
+def test_model_files_default_to_the_repository_paths():
+    from ocr import common, handwriting, scan as S  # noqa: F401
+    files = common.model_files()
+    assert common.MODEL_ROOT == common.ROOT or os.environ.get(common.MODEL_ROOT_ENV)
+    assert files["detector"] == common.DET_CKPT and files["recogniser"] == common.REC_CKPT
+    assert files["orientation"] == O.ORIENT_CKPT and files["scriptclf"] == scriptclf.CKPT
+    assert files["handwriting"] == handwriting.HW_DIR
+    other = common.model_files("/somewhere/else")
+    assert other["orientation"] == "/somewhere/else/checkpoints/orientation_v1/orientation.pt"
+    assert other["detector"] == "/somewhere/else/models/ocr/det_fast_base_ft.pt"
+
+
+def test_the_environment_variable_moves_every_model_path(tmp_path):
+    """OCR_MODEL_ROOT (read at import) moves every path, including what /api/ocr checks for, in a fresh process."""
+    import subprocess
+    import sys
+    code = ("import json; from ocr import api, common, handwriting, orientation, scriptclf; "
+            "print(json.dumps([common.DET_CKPT, common.REC_CKPT, orientation.ORIENT_CKPT, scriptclf.CKPT, "
+            "handwriting.HW_DIR, *api.V2_FILES.values()]))")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    out = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, check=True,
+                         env={**os.environ, "OCR_MODEL_ROOT": str(tmp_path)}).stdout
+    import json
+    paths = json.loads(out)
+    assert all(p.startswith(str(tmp_path) + os.sep) for p in paths), paths
+
+
+def test_scanner_loads_every_model_from_model_root(monkeypatch, tmp_path):
+    """Scanner(model_root=...) threads the folder through to every loader; the defaults stay as they were."""
+    from ocr import scan as S
+    seen = {}
+    monkeypatch.setattr(S.OcrPipeline, "load", classmethod(
+        lambda cls, weights="finetuned", use_scanner=True, model_root=None: seen.setdefault("ocr", model_root)))
+    monkeypatch.setattr(S.O, "load_orient", lambda ckpt=O.ORIENT_CKPT: seen.setdefault("orient", ckpt))
+    monkeypatch.setattr(S.scriptclf, "load_clf", lambda ckpt=scriptclf.CKPT: seen.setdefault("clf", ckpt))
+
+    class Hw:
+        def __init__(self, num_beams=1, model_root=None):
+            seen["hw"] = model_root
+
+    monkeypatch.setattr(S, "HandwritingReader", Hw)
+    S.Scanner(model_root=str(tmp_path))
+    assert seen == {"ocr": str(tmp_path), "orient": str(tmp_path / "checkpoints" / "orientation_v1" / "orientation.pt"),
+                    "clf": str(tmp_path / "checkpoints" / "scriptclf_v1" / "scriptclf.pt"), "hw": str(tmp_path)}
+    seen.clear()
+    S.Scanner()
+    assert seen == {"ocr": None, "orient": O.ORIENT_CKPT, "clf": scriptclf.CKPT, "hw": None}
+
+
+def test_handwriting_reader_looks_in_model_root(monkeypatch, tmp_path):
+    import sys
+    import types
+    from ocr import handwriting as H
+    got = []
+
+    class Fake:
+        @classmethod
+        def from_pretrained(cls, path, **kw):
+            got.append(path)
+            return cls()
+
+        def eval(self):
+            return self
+
+    fake = types.ModuleType("transformers")
+    fake.TrOCRProcessor = fake.VisionEncoderDecoderModel = Fake
+    monkeypatch.setitem(sys.modules, "transformers", fake)
+    hw_dir = tmp_path / "checkpoints" / "handwriting_v1"
+    hw_dir.mkdir(parents=True)
+    (hw_dir / "config.json").write_text("{}")
+    assert H.HandwritingReader(model_root=str(tmp_path)).name == str(hw_dir)
+    assert H.HandwritingReader(model_root=str(tmp_path / "empty")).name == H.HW_NAME  # as without the folder
+    assert H.HandwritingReader().name == (H.HW_DIR if os.path.exists(os.path.join(H.HW_DIR, "config.json")) else H.HW_NAME)

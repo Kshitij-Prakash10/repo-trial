@@ -1,6 +1,6 @@
 # Handwriting and rotated pages (ocr/scan.py, ocr/handwriting.py, ocr/train_hw.py, ocr/evaluate_v2.py).
-# Install after requirements-ocr.txt, as a separate command: transformers 4.57 needs huggingface_hub < 1.0,
-# so this pin replaces the one in requirements-ocr.txt (the data download scripts work with both).
+# Needs requirements-ocr.txt (it can be installed in the same command). transformers 4.57 needs
+# huggingface_hub < 1.0; requirements-data.txt (the data download scripts) uses the same pin.
 transformers==4.57.1
 tokenizers==0.22.2
 sentencepiece==0.2.3

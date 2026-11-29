@@ -19,6 +19,7 @@ reading, while still reading most handwriting with the handwriting model.
 from __future__ import annotations
 
 import re
+import threading
 import time
 
 import numpy as np
@@ -39,6 +40,7 @@ _RULE_TEXT = re.compile(r"[-_=.:~\u2013\u2014\u00b7]{2,}")  # a printed reading 
 _LETTER = re.compile(r"[^\W\d_]")
 _ALNUM = re.compile(r"[^\W_]")
 _DEFAULT: "Scanner | None" = None
+_DEFAULT_LOCK = threading.Lock()  # scan() builds _DEFAULT once, even when called from several threads at once
 
 
 class Scanner:
@@ -47,19 +49,24 @@ class Scanner:
     def __init__(self, orientation: bool = True, deskew: bool = False, handwriting: bool = True,
                  page_scanner: bool = True, postcorrect: bool = False, weights: str = "finetuned",
                  flip_check: bool = True, mask_neighbours: bool = False, flag_misread_digits: bool | None = None,
-                 hw_beams: int = 1):
+                 hw_beams: int = 1, model_root: str | None = None):
+        """model_root: a folder laid out like this repository (models/ocr/, checkpoints/; see
+        ocr.common.model_files) to load every model from; default ocr.common.MODEL_ROOT (the repository,
+        or the folder in the environment variable OCR_MODEL_ROOT)."""
         if postcorrect:
             # Withdrawn: on medical text it rewrites drug names and units (digoxin -> dioxin,
             # mmol -> mol), and the evaluation found no gain from it (reports/final_report.md).
             raise ValueError("Lexicon post-correction is switched off: it changes medicine names and units.")
-        self.ocr = OcrPipeline.load(weights, use_scanner=page_scanner)
-        self.orient = O.load_orient() if orientation else None
+        files = common.model_files(model_root) if model_root else None
+        self.ocr = OcrPipeline.load(weights, use_scanner=page_scanner, model_root=model_root)
+        self.orient = (O.load_orient(files["orientation"]) if files else O.load_orient()) if orientation else None
         self.do_deskew = deskew
         self.flip_check = flip_check
-        self.clf = scriptclf.load_clf() if handwriting else None
+        self.clf = (scriptclf.load_clf(files["scriptclf"]) if files else scriptclf.load_clf()) if handwriting else None
         # hw_beams: beam width of the handwriting decoder (1: greedy, the default). Experiment, README
         # "Handwriting decoding (experiment)"; it changes only what the handwriting reader reads.
-        self.hw = HandwritingReader(num_beams=hw_beams) if handwriting else None
+        hw_kw = {"model_root": model_root} if model_root else {}
+        self.hw = HandwritingReader(num_beams=hw_beams, **hw_kw) if handwriting else None
         self.postcorrect = postcorrect
         # Paint out words of neighbouring lines inside a handwriting line's crop (ocr.hwdata.rect_crop).
         # Off by default: its effect on real handwriting (GNHK) has not been measured yet.
@@ -127,12 +134,23 @@ class Scanner:
             ln["low_confidence"] = bool(ln["confidence"] < LOW_CONFIDENCE)
             ln["confirm_numbers"] = confirm_numbers(ln, script_known=routed, flag_misread_digits=misread)
             ln["has_numbers"] = has_number_or_unit(ln["text"])
-        lines = [ln for ln in lines if ln["text"].strip()]
+        lines = drop_empty_lines(lines, words)
         return {"text": "\n".join(ln["text"] for ln in lines), "confidences": [ln["confidence"] for ln in lines],
                 "lines": lines, "words": words, "preprocessing": pre, "page": base["page"], "source": base["source"],
                 "scanner": base["scanner"], "models": {**(base["models"] if isinstance(base["models"], dict) else {}),
                                                        "handwriting": getattr(self.hw, "name", None)},
                 "seconds": round(time.perf_counter() - t0, 3)}
+
+
+def drop_empty_lines(lines: list[dict], words: list[dict]) -> list[dict]:
+    """The lines whose text is not empty. Each word's "line" is renumbered to the line's new place, and set
+    to None for a word of a dropped line (its box stays in `words`, so the lines' word indices stay valid)."""
+    kept = [i for i, ln in enumerate(lines) if ln["text"].strip()]
+    new_place = {old: new for new, old in enumerate(kept)}
+    for w in words:
+        if w.get("line") is not None:
+            w["line"] = new_place.get(w["line"])
+    return [lines[i] for i in kept]
 
 
 def route_share(word_handwritten_probs) -> float:
@@ -155,12 +173,17 @@ def choose_reading(printed_text: str, printed_confidence: float, handwriting_tex
     """For a routed line: (use the handwriting reading?, why it was rejected or "").
 
     The handwriting reading is rejected when keep_printed says the printed reading must stay (rules and
-    dashes); otherwise it is used when its confidence is strictly higher than the printed line's
+    dashes). Otherwise, when exactly one of the two readings is empty, the other one is used whatever the
+    confidences (an empty line is dropped from the result, so choosing it would lose the line); else the
+    handwriting reading is used when its confidence is strictly higher than the printed line's
     confidence (ocr.pipeline.line_confidence; chosen on validation). Scanner.run and the annotated-crop
     benchmark (benchmarks/run_handwriting.read_pages) both call this, so they cannot diverge."""
     keep, why = keep_printed(printed_text, handwriting_text, crop)
     if keep:
         return False, why
+    printed_empty, hw_empty = not (printed_text or "").strip(), not (handwriting_text or "").strip()
+    if printed_empty != hw_empty:
+        return printed_empty, ""
     return bool(handwriting_confidence > printed_confidence), ""
 
 
@@ -219,7 +242,9 @@ def scan(image_path: str) -> tuple[str, list[float]]:
     the confidence of each of those lines (0 to 1). Loads the models on first use."""
     global _DEFAULT
     if _DEFAULT is None:
-        _DEFAULT = Scanner()
+        with _DEFAULT_LOCK:
+            if _DEFAULT is None:
+                _DEFAULT = Scanner()
     with Image.open(image_path) as f:
         image = ImageOps.exif_transpose(f)
         image.load()

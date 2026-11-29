@@ -1,0 +1,8 @@
+# Data download and conversion only (scripts/download_data.py, scripts/download_handwriting.py,
+# scripts/fetch_shareable_data.sh); not needed to run or test the OCR. Kept out of requirements-ocr.txt so
+# that the OCR and handwriting files install together: transformers 4.57 needs huggingface_hub < 1.0, the
+# same pin as in requirements-handwriting.txt. (requirements-finetune.txt pins its own, newer version.)
+#   pip install -r requirements-data.txt
+huggingface_hub==0.36.2
+pyarrow==26.0.1
+pillow==12.3.0

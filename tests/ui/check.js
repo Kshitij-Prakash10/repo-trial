@@ -21,7 +21,8 @@
  * scanning); storage shown, deleting a user deletes their files, no horizontal scroll at 360 px, keyboard
  * menu on mobile, no page errors.
  *
- * Env: BASE_URL (skip starting a server), PYTHON (default "python3"), UI_PORT (default 8123),
+ * Env: BASE_URL (skip starting a server), PYTHON (default: .venv/bin/python when the repository has one,
+ *      else "python3"), UI_PORT (default 8123),
  *      SCREENSHOT_DIR (save screenshots at 1280 and 375 px, light and dark).
  * Exit code 0 when every check passes. All test data is synthetic.
  */
@@ -37,6 +38,8 @@ const http = require("http");
 const ROOT = path.resolve(__dirname, "..", "..");
 const PORT = Number(process.env.UI_PORT || 8123);
 let BASE = process.env.BASE_URL || `http://127.0.0.1:${PORT}`;
+const VENV_PY = path.join(ROOT, ".venv", process.platform === "win32" ? "Scripts\\python.exe" : "bin/python");
+const PYTHON = process.env.PYTHON || (fs.existsSync(VENV_PY) ? VENV_PY : "python3");
 BASE = BASE.replace(/\/+$/, "");
 const SHOTS = process.env.SCREENSHOT_DIR || "";
 
@@ -107,7 +110,7 @@ function waitFor(url, ms = 15000) {
 async function main() {
   let server = null;
   if (!process.env.BASE_URL) {
-    const py = process.env.PYTHON || "python3";
+    const py = PYTHON;
     server = spawn(py, ["server.py"], { cwd: ROOT, env: { ...process.env, HOST: "127.0.0.1", PORT: String(PORT) }, stdio: ["ignore", "pipe", "pipe"] });
     let log = "";
     server.stdout.on("data", (d) => { log += d; });
@@ -539,7 +542,7 @@ async function main() {
     "    out.append(_line(ln))",
     "print(json.dumps(out))"].join("\n");
   function serverLines(texts) {
-    const r = spawnSync(process.env.PYTHON || "python3", ["-c", PY_LINES, JSON.stringify(texts)],
+    const r = spawnSync(PYTHON, ["-c", PY_LINES, JSON.stringify(texts)],
       { cwd: ROOT, encoding: "utf8", timeout: 180000, env: { ...process.env, PYTHONWARNINGS: "ignore" } });
     if (r.status !== 0) throw new Error("could not compute the lines: " + r.stderr);
     return JSON.parse(r.stdout.trim().split("\n").pop());

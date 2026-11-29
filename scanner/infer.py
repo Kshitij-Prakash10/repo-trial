@@ -269,7 +269,9 @@ def scan(image: Image.Image, mode: str = "gray") -> dict:
         page = enh.enhance(geo.warp(work, q), mode)
         return {"page_found": True, "corners": (q / s).round(1).tolist(), "confidence": round(res["confidence"], 3),
                 "image": page, "model_version": version, "method": "ml"}
-    except Exception:
+    except Exception as err:  # never raise on a valid image (module docstring), but say what went wrong
+        log.warning("Page detection failed (%s: %s); returning the whole image.", type(err).__name__, err,
+                    exc_info=True)
         return _fallback(img, mode, version)
 
 

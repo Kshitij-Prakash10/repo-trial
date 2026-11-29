@@ -26,6 +26,10 @@ from werkzeug.exceptions import HTTPException
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 MAX_REQUEST_BYTES = 11 * 1024 * 1024  # bytes; the scanner accepts photos up to 10 MB
+# waitress's own body limit. It answers a larger body itself, in plain text, before the app sees it, so it
+# is set well above MAX_REQUEST_BYTES: bodies up to this size get the app's JSON 413 instead (Flask
+# refuses them from the Content-Length, without reading them). Bodies are still bounded.
+SERVER_MAX_BODY_BYTES = 32 * 1024 * 1024
 STATIC_DIRS = ("css", "js")  # the only folders served, besides index.html
 STATIC_SUFFIXES = (".css", ".js", ".svg", ".png", ".ico", ".webp", ".woff2")
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")  # HOST values that mean "this computer only"
@@ -200,8 +204,13 @@ def main() -> None:
               "server is used. It has no connection limits or timeouts.")
         app.run(host=host, port=port, debug=False, threaded=True)
         return
-    serve(app, host=host, port=port, threads=SERVER_THREADS, channel_timeout=CHANNEL_TIMEOUT,
-          max_request_body_size=MAX_REQUEST_BYTES, ident=None)
+    serve(app, host=host, port=port, **waitress_options())
+
+
+def waitress_options() -> dict:
+    """The settings main() starts waitress with (besides host and port)."""
+    return {"threads": SERVER_THREADS, "channel_timeout": CHANNEL_TIMEOUT,
+            "max_request_body_size": SERVER_MAX_BODY_BYTES, "ident": None}
 
 
 if __name__ == "__main__":
