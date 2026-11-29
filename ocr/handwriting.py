@@ -11,11 +11,11 @@ import numpy as np
 import torch
 from PIL import Image
 
-from ocr.common import ROOT
+from ocr.common import CKPT_DIR
 
 HW_NAME = "microsoft/trocr-small-handwritten"
 HW_REVISION = "b4648cfa171985a6745f37ddd637e98c0da958ac"  # Hugging Face commit of HW_NAME (main, as used here)
-HW_DIR = os.path.join(ROOT, "checkpoints", "handwriting_v1")
+HW_DIR = os.path.join(CKPT_DIR, "handwriting_v1")
 MAX_TOKENS = 96
 NO_REPEAT = 4  # stops the decoder from looping on short or unclear lines
 
@@ -47,12 +47,17 @@ class HandwritingReader:
     """Wraps processor + model. `read` takes RGB arrays or PIL images of single text lines."""
 
     def __init__(self, path_or_name: str | None = None, revision: str | None = None, local_only: bool = False,
-                 num_beams: int = 1):
+                 num_beams: int = 1, model_root: str | None = None):
         """num_beams: beam width of the decoder for read() (1: greedy, the default). An experiment, see
-        README "Handwriting decoding (experiment)"."""
+        README "Handwriting decoding (experiment)". model_root: look for the fine-tuned copy there
+        (ocr.common.model_files) instead of HW_DIR; ignored when path_or_name is given."""
         from transformers import TrOCRProcessor, VisionEncoderDecoderModel
         if path_or_name is None:
-            path_or_name = HW_DIR if os.path.exists(os.path.join(HW_DIR, "config.json")) else HW_NAME
+            hw_dir = HW_DIR
+            if model_root:
+                from ocr.common import model_files
+                hw_dir = model_files(model_root)["handwriting"]
+            path_or_name = hw_dir if os.path.exists(os.path.join(hw_dir, "config.json")) else HW_NAME
         kw = {"local_files_only": local_only}
         if revision is None and path_or_name == HW_NAME:
             revision = HW_REVISION

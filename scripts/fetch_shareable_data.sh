@@ -4,7 +4,7 @@
 #
 #   bash scripts/fetch_shareable_data.sh          # then: git push
 #
-# Needs: git-lfs, Python with huggingface_hub, pyarrow and pillow (pip install -r requirements-ocr.txt),
+# Needs: git-lfs, Python with huggingface_hub, pyarrow and pillow (pip install -r requirements-data.txt),
 # about 8 GB of free disk, and the internet (about 3.3 GB of downloads). Safe to run again: steps
 # already done are skipped. IAM and FUNSD are not touched (their licences do not allow re-sharing).
 set -euo pipefail

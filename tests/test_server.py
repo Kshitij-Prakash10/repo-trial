@@ -213,3 +213,33 @@ def test_only_allowed_host_names_are_answered():
 
 def test_any_host_name_is_answered_when_no_list_is_given(client):
     assert client.get("/", headers={"Host": "diary.lan:8000"}).status_code == 200
+
+
+def test_waitress_answers_an_upload_above_the_app_limit_with_json_413():
+    """Through waitress itself, as main() starts it: a 15 MB upload (above MAX_REQUEST_BYTES, below waitress's
+    own limit) reaches Flask and gets the JSON 413, not waitress's plain-text one. The body stays bounded."""
+    waitress = pytest.importorskip("waitress.server")
+    import http.client
+    import threading
+
+    opts = server.waitress_options()
+    assert server.MAX_REQUEST_BYTES < opts["max_request_body_size"] <= 64 * 1024 * 1024
+    app = server.create_app()
+    srv = waitress.create_server(app, host="127.0.0.1", port=0, **{**opts, "threads": 2})
+    t = threading.Thread(target=srv.run, daemon=True)
+    t.start()
+    try:
+        boundary = "x" * 16
+        body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\n\r\n".encode()
+                + b"\0" * (15 * 1024 * 1024) + f"\r\n--{boundary}--\r\n".encode())
+        for path in ("/api/ocr", "/api/scan"):
+            conn = http.client.HTTPConnection("127.0.0.1", srv.effective_port, timeout=30)
+            conn.request("POST", path, body=body, headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+            r = conn.getresponse()
+            data = r.read()
+            conn.close()
+            assert r.status == 413, (path, data[:200])
+            assert r.getheader("Content-Type", "").startswith("application/json"), (path, data[:200])
+    finally:
+        srv.task_dispatcher.shutdown()
+        srv.close()

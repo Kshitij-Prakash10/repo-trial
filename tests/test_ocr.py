@@ -1,6 +1,8 @@
 """Fast unit tests for the OCR code (no datasets, no model weights)."""
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import pytest
 
@@ -537,3 +539,144 @@ def test_numeric_line_accuracy_uses_reference_to_include_lost_doses():
         ("0.5   mL", "0.5 mL"), ("10", "no number"),
     ]) == {"exact": 1, "total": 3, "accuracy": 0.3333}
     assert common.numeric_line_accuracy([])["accuracy"] is None
+
+
+# ---------------------------------------------------------------- ocr_scan.py, lazy scanner import, model_root
+
+class _FakeOcrPipeline:
+    """Stands in for OcrPipeline in ocr_scan.py: the result keys the script uses, one word box."""
+
+    def __init__(self, scanner_used: bool):
+        self.scanner_used = scanner_used
+
+    def run(self, image):
+        from ocr.pipeline import MAX_SIDE
+        s = min(1.0, MAX_SIDE / max(image.size))
+        w, h = max(1, int(image.width * s)), max(1, int(image.height * s))
+        corners = [[10, 10], [image.width - 10, 10], [image.width - 10, image.height - 10], [10, image.height - 10]]
+        scan = {"used": self.scanner_used, "reason": "test", "corners": corners if self.scanner_used else None}
+        return {"text": "Total 9.00", "lines": [{"text": "Total 9.00", "words": [0]}],
+                "words": [{"text": "Total", "box": [2.0, 2.0, 20.0, 12.0], "line": 0}],
+                "page": {"width": w, "height": h}, "scanner": scan, "seconds": 0.01}
+
+
+def _image(mode: str, size=(120, 80)):
+    from PIL import Image
+    if mode == "I;16":
+        return Image.fromarray(np.full(size[::-1], 40000, np.uint16))
+    if mode == "RGBA":
+        return Image.new("RGBA", size, (255, 255, 255, 0))
+    return Image.new(mode, size, {"L": 255, "CMYK": (0, 0, 0, 0), "P": 0, "1": 1}[mode])
+
+
+@pytest.mark.parametrize("scanner_used", [False, True])
+@pytest.mark.parametrize("mode, ext", [("I;16", "png"), ("L", "png"), ("CMYK", "jpg"), ("RGBA", "png"),
+                                       ("P", "png"), ("1", "png")])
+@pytest.mark.parametrize("overlay_ext", ["png", "jpg"])
+def test_ocr_scan_overlay_works_for_any_image_mode(monkeypatch, tmp_path, mode, ext, overlay_ext, scanner_used):
+    pytest.importorskip("torch")
+    from PIL import Image
+    import ocr_scan
+    from ocr import pipeline
+    src = tmp_path / f"page.{ext}"
+    _image(mode).save(src)
+    monkeypatch.setattr(pipeline.OcrPipeline, "load", classmethod(lambda cls, *a, **k: _FakeOcrPipeline(scanner_used)))
+    overlay = tmp_path / f"boxes.{overlay_ext}"
+    assert ocr_scan.main(["--image", str(src), "--out", str(tmp_path / "r.json"), "--overlay", str(overlay)]) == 0
+    with Image.open(overlay) as im:
+        assert im.mode == "RGB"
+        if not scanner_used:
+            assert im.size == (120, 80)
+            if overlay_ext == "png":
+                assert im.getpixel((2, 7)) == (220, 0, 0)  # the word box is drawn in red
+
+
+def test_ocr_scan_overlay_uses_the_pipelines_working_size(monkeypatch, tmp_path):
+    pytest.importorskip("torch")
+    from PIL import Image
+    import ocr_scan
+    from ocr import pipeline
+    monkeypatch.setattr(pipeline, "MAX_SIDE", 50)  # the one constant, not a copy of its value
+    monkeypatch.setattr(pipeline.OcrPipeline, "load", classmethod(lambda cls, *a, **k: _FakeOcrPipeline(True)))
+    seen = []
+    import scanner.geometry as geo
+    real = geo.warp
+    monkeypatch.setattr(geo, "warp", lambda img, q: seen.append(img.size) or real(img, q))
+    src = tmp_path / "page.png"
+    _image("L", (200, 100)).save(src)
+    assert ocr_scan.main(["--image", str(src), "--out", str(tmp_path / "r.json"),
+                          "--overlay", str(tmp_path / "o.png")]) == 0
+    assert seen == [(50, 25)]
+
+
+@pytest.mark.parametrize("out", ["r.txt", "sub/r.txt"])
+def test_ocr_scan_refuses_an_out_path_the_text_would_overwrite(tmp_path, capsys, out):
+    import ocr_scan
+    from PIL import Image
+    src = tmp_path / "page.png"
+    Image.new("RGB", (40, 30), "white").save(src)
+    target = tmp_path / out
+    assert ocr_scan.main(["--image", str(src), "--out", str(target)]) == 2  # before any model is loaded
+    assert "--out" in capsys.readouterr().err and not target.exists()
+
+
+def test_ocr_scan_text_goes_next_to_the_json(monkeypatch, tmp_path):
+    pytest.importorskip("torch")
+    import json
+    import ocr_scan
+    from PIL import Image
+    from ocr import pipeline
+    monkeypatch.setattr(pipeline.OcrPipeline, "load", classmethod(lambda cls, *a, **k: _FakeOcrPipeline(False)))
+    src = tmp_path / "page.png"
+    Image.new("RGB", (40, 30), "white").save(src)
+    assert ocr_scan.main(["--image", str(src), "--out", str(tmp_path / "r.json")]) == 0
+    assert json.loads((tmp_path / "r.json").read_text())["text"] == "Total 9.00"
+    assert (tmp_path / "r.txt").read_text() == "Total 9.00\n"
+
+
+def test_the_pipeline_imports_the_scanner_only_when_its_stage_is_used():
+    """import ocr.pipeline, and OcrPipeline(use_scanner=False), load no scanner model code."""
+    pytest.importorskip("torch")
+    import subprocess
+    import sys
+    code = ("import sys, numpy as np; import ocr.pipeline as p; "
+            "before = sorted(m for m in sys.modules if m == 'scanner' or m.startswith('scanner.')); "
+            "o = object.__new__(p.OcrPipeline); o.use_scanner, o.scanner_model, o.name = False, None, 'x'; "
+            "o.detect = lambda a: (np.zeros((0, 4)), np.zeros(0)); o.recognise = lambda a, b: []; "
+            "from PIL import Image; o.run(Image.new('RGB', (40, 30))); "
+            "after = sorted(m for m in sys.modules if m == 'scanner' or m.startswith('scanner.')); print(before, after)")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    out = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=120, check=True)
+    assert out.stdout.strip() == "[] ['scanner', 'scanner.convert']", out.stdout + out.stderr
+
+
+def test_pipeline_load_takes_checkpoints_from_model_root(monkeypatch, tmp_path):
+    pytest.importorskip("torch")
+    from ocr import models, pipeline
+    got = {}
+    monkeypatch.setattr(models, "load_det", lambda ckpt=None: got.setdefault("det", ckpt))
+    monkeypatch.setattr(models, "load_rec", lambda ckpt=None: got.setdefault("rec", ckpt))
+    monkeypatch.setattr(pipeline.OcrPipeline, "__init__",
+                        lambda self, d, r, use_scanner=True, name="custom", model_root=None:
+                        got.update(name=name, model_root=model_root) or None)
+    with pytest.raises(FileNotFoundError, match="no fine-tuned checkpoint"):
+        pipeline.OcrPipeline.load("finetuned", model_root=str(tmp_path))
+    rec = tmp_path / "models" / "ocr" / "rec_crnn_mobilenet_v3_large_ft.pt"
+    rec.parent.mkdir(parents=True)
+    rec.write_bytes(b"x")
+    pipeline.OcrPipeline.load("finetuned", model_root=str(tmp_path))
+    assert got == {"det": None, "rec": str(rec), "name": {"detector": "pretrained", "recogniser": "finetuned"},
+                   "model_root": str(tmp_path)}
+
+
+def test_scanner_model_is_looked_up_in_model_root(monkeypatch, tmp_path):
+    pytest.importorskip("torch")
+    from ocr import pipeline
+    from scanner import infer
+    calls = []
+    monkeypatch.setattr(infer, "load_model", lambda path=None: calls.append(path) or {"path": path})
+    assert pipeline.load_scanner_model() == {"path": None}  # the default: the scanner package's own model
+    assert pipeline.load_scanner_model(str(tmp_path)) == {"path": None}  # nothing there: the same
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "scanner.joblib").write_bytes(b"x")
+    assert pipeline.load_scanner_model(str(tmp_path)) == {"path": str(tmp_path / "models" / "scanner.joblib")}

@@ -21,10 +21,10 @@ import torch
 from torch import nn
 
 from ocr import hwdata
-from ocr.common import ROOT
+from ocr.common import CKPT_DIR, ROOT
 from ocr.data import word_crops
 
-CKPT = os.path.join(ROOT, "checkpoints", "scriptclf_v1", "scriptclf.pt")
+CKPT = os.path.join(CKPT_DIR, "scriptclf_v1", "scriptclf.pt")
 H, W = 32, 96
 
 

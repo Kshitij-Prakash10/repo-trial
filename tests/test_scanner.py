@@ -469,3 +469,16 @@ def test_one_distant_opaque_pixel_leaves_the_outline_alone(client, sample):
         uploaded.append(r.get_json())
     assert uploaded[0]["page_found"] == uploaded[1]["page_found"] == direct[0]["page_found"]
     assert np.abs(np.array(uploaded[0]["corners"]) - np.array(uploaded[1]["corners"])).max() <= 1.0
+
+
+def test_a_failure_inside_detection_is_logged_not_swallowed(monkeypatch, caplog, sample):
+    def broken(*a, **k):
+        raise RuntimeError("bad quad")
+
+    if infer.load_model() is None:
+        pytest.skip("no scanner model file")
+    monkeypatch.setattr(infer, "detect", broken)
+    with caplog.at_level("WARNING", logger="healthdiary.scanner"):
+        res = infer.scan(sample.image, "gray")
+    assert res["method"] == "fallback"
+    assert any("RuntimeError" in r.getMessage() and "bad quad" in r.getMessage() for r in caplog.records)

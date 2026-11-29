@@ -12,7 +12,13 @@ POST /api/ocr         multipart: image (JPEG, PNG or WebP, at most 10 MB) and tw
                           "page": {"width", "height"}, "seconds", "models", "pipeline": "v2" | "v1",
                           "preprocessing": {"quarter_turns", "orientation_confidence", "deskew_degrees",
                                             "flip_check", "deskew_requested", "deskew_applied"}}
-                      Boxes are [x0, y0, x1, y1] in pixels of the page; confidences are 0..1.
+                      Boxes are [x0, y0, x1, y1] in pixels of the page that was read ("page" gives its
+                      size): with v2 that is the upload after it was turned upright (quarter_turns; 1 or
+                      3 swap width and height) and, when deskew_applied, straightened, so boxes do not
+                      map 1:1 onto the uploaded image then. Confidences are 0..1. A word's "line" is the
+                      index of its line in "lines" (null when its line read as empty and was dropped).
+                      deskew_applied: the page was straightened (v2 only, deskew requested, and a
+                      non-zero angle found: deskew_degrees).
                       confirm_numbers: a person must check the line's numbers against the page whatever
                       its confidence: it went to the handwriting reader and a reading holds a number or
                       dose unit, or a unit has no number of its own right before it ("Omeprazole mg",
@@ -39,7 +45,10 @@ busy (then with a Retry-After header).
 The heavy packages (torch, python-doctr: requirements-ocr.txt; transformers:
 requirements-handwriting.txt) are optional and are imported only on the first POST, never when the
 server starts. The models are loaded once and one page is read at a time (a lock), because this runs on
-one CPU; with v2 they take about 1.3 GB of memory. At most MAX_WAITING requests are held at once and none
+one CPU. Loading and reading always run on one dedicated worker thread, never on the server thread that
+took the request: PyTorch keeps a pool of worker threads (and memory) for every thread that calls it, so
+with the server's 8 threads each reading in turn the process grew past 2 GB in ten requests (and kept
+growing). With v2 the process takes about 1.5 GB once loaded, up to about 2 GB while a page is read. At most MAX_WAITING requests are held at once and none
 waits longer than LOCK_WAIT seconds; beyond that the endpoint answers 503 "busy". Whether OCR can run is
 checked after the file header is read and before the image is decoded. Nothing is downloaded: when a
 model file that is needed is not on this computer, the endpoint answers 503 instead of fetching it.
@@ -52,13 +61,14 @@ import io
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 import warnings
 from typing import Any, Optional, Tuple
 
 from flask import Blueprint, jsonify, request
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from ocr.common import DET_CKPT, REC_CKPT, ROOT, has_number_or_unit, line_confirm_numbers  # torch-free: the status check must not import torch
+from ocr.common import CKPT_DIR, DET_CKPT, REC_CKPT, ROOT, has_number_or_unit, line_confirm_numbers  # torch-free: the status check must not import torch
 
 ocr_bp = Blueprint("ocr", __name__)
 
@@ -85,7 +95,6 @@ MIN_WEIGHTS_BYTES = 1024  # the real files are megabytes; anything smaller is a 
 # ocr/scriptclf.py and ocr/handwriting.py load.
 V2_PACKAGES = ("transformers",)
 V2_SETUP_HINT = "pip install -r requirements-handwriting.txt"
-CKPT_DIR = os.path.join(ROOT, "checkpoints")
 V2_FILES = {"orientation": os.path.join(CKPT_DIR, "orientation_v1", "orientation.pt"),
             "printed / handwritten routing": os.path.join(CKPT_DIR, "scriptclf_v1", "scriptclf.pt"),
             "handwriting": os.path.join(CKPT_DIR, "handwriting_v1", "config.json")}
@@ -96,6 +105,8 @@ _v2_error: Optional[str] = None  # why v2 failed to load in this process (v1 was
 _load_error: Optional[str] = None  # why the last load failed, shown by the status endpoint
 _load_error_at = 0.0  # time.monotonic() of that failure; it stops counting after LOAD_RETRY seconds
 _slots = threading.BoundedSemaphore(MAX_WAITING)  # requests inside the endpoint
+# The one thread that loads and runs the models (see the module docstring). Started on first use.
+_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr-worker")
 
 
 class OcrUnavailable(RuntimeError):
@@ -261,31 +272,38 @@ def read_page(image: Image.Image, use_scanner: bool = False, deskew: bool = Fals
 
     Returns the pipeline's result plus "pipeline" ("v2" or "v1") and, under "preprocessing",
     "deskew_requested" and "deskew_applied". The per-request settings live on the shared model object,
-    so they are set while the lock is held and put back to off before it is released."""
+    so they are set while the lock is held and put back to off before it is released. The work itself
+    (loading included) runs on `_worker`, the one model thread; the caller waits for it."""
     if not _lock.acquire(timeout=LOCK_WAIT):
         raise OcrBusy("Other pages are still being read. Try again in a moment.")
     try:
-        pipe = get_pipeline()
-        v2 = is_v2(pipe)
-        printed = pipe.ocr if v2 else pipe  # the object that holds use_scanner
-        printed.use_scanner = bool(use_scanner)
-        if v2:
-            pipe.do_deskew = bool(deskew)
-        try:
-            from scanner.api import to_rgb8  # transparent areas -> white, 16-bit grey -> 8 bits
-            res = dict(pipe.run(to_rgb8(image)))
-        finally:
-            printed.use_scanner = False
-            if v2:
-                pipe.do_deskew = False
-        pre = dict(res.get("preprocessing") or {})
-        pre["deskew_requested"] = bool(deskew)
-        pre["deskew_applied"] = bool(v2 and deskew)
-        res["preprocessing"] = pre
-        res["pipeline"] = "v2" if v2 else "v1"
-        return res
+        return _worker.submit(_read_page_locked, image, use_scanner, deskew).result()
     finally:
         _lock.release()
+
+
+def _read_page_locked(image: Image.Image, use_scanner: bool, deskew: bool) -> dict:
+    """read_page's work, on the model thread with `_lock` held."""
+    pipe = get_pipeline()
+    v2 = is_v2(pipe)
+    printed = pipe.ocr if v2 else pipe  # the object that holds use_scanner
+    printed.use_scanner = bool(use_scanner)
+    if v2:
+        pipe.do_deskew = bool(deskew)
+    try:
+        from scanner.api import to_rgb8  # transparent areas -> white, 16-bit grey -> 8 bits
+        res = dict(pipe.run(to_rgb8(image)))
+    finally:
+        printed.use_scanner = False
+        if v2:
+            pipe.do_deskew = False
+    pre = dict(res.get("preprocessing") or {})
+    pre["deskew_requested"] = bool(deskew)
+    # applied: the page was actually straightened (v2 ran deskew and it turned the page by a non-zero angle)
+    pre["deskew_applied"] = bool(v2 and deskew and float(pre.get("deskew_degrees") or 0.0) != 0.0)
+    res["preprocessing"] = pre
+    res["pipeline"] = "v2" if v2 else "v1"
+    return res
 
 
 def image_size_problem(fmt: str, w: int, h: int) -> Optional[str]:
@@ -308,6 +326,7 @@ def _busy(msg: str):
 
 
 def _file_size(f) -> int:
+    """Size of the uploaded file in bytes; the stream is left where it was."""
     stream = f.stream
     try:
         pos = stream.tell()
@@ -315,8 +334,10 @@ def _file_size(f) -> int:
         n = stream.tell()
         stream.seek(pos)
         return n
-    except (AttributeError, OSError):
-        return len(f.read())
+    except (AttributeError, OSError):  # a stream that cannot seek: read it, and keep the bytes for the caller
+        data = f.read(MAX_BYTES + 1)
+        f.stream = io.BytesIO(data)
+        return len(data)
 
 
 def _flag(value: Optional[str]) -> Optional[bool]:
@@ -389,7 +410,9 @@ def _read_upload():
                     return _err(reason, 503)
             im = ImageOps.exif_transpose(im)
             im.load()
-    except (UnidentifiedImageError, Image.DecompressionBombError, Image.DecompressionBombWarning):
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning):  # Pillow's own pixel limit
+        return _err("image has too many pixels", 400)
+    except UnidentifiedImageError:
         return _err("file is not a readable image", 400)
     except Exception:  # truncated or malformed files, broken EXIF
         return _err("file is not a readable image", 400)

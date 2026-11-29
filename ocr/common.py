@@ -17,10 +17,34 @@ DATASETS = ("funsd", "sroie", "cord")
 # "TOTAL"), so text from these datasets is compared without case. FUNSD and CORD keep case.
 CASE_INSENSITIVE = ("sroie",)
 SEGMENT_GAP = 2.0  # a horizontal gap wider than this many line heights splits a line into segments
+# Where the model files are: a folder laid out like this repository (models/ocr/ and checkpoints/, see
+# model_files). The repository itself unless the environment variable OCR_MODEL_ROOT names another folder
+# (read once, at import); Scanner(model_root=...) and OcrPipeline.load(model_root=...) take one per call.
+MODEL_ROOT_ENV = "OCR_MODEL_ROOT"
+MODEL_ROOT = os.path.abspath(os.environ.get(MODEL_ROOT_ENV) or ROOT)
+CKPT_DIR = os.path.join(MODEL_ROOT, "checkpoints")  # orientation, routing and handwriting checkpoints
 # Fine-tuned weights (ocr/models.py loads them; ocr/api.py checks for them without importing torch).
-MODEL_DIR = os.path.join(ROOT, "models", "ocr")
+MODEL_DIR = os.path.join(MODEL_ROOT, "models", "ocr")
 DET_CKPT = os.path.join(MODEL_DIR, "det_fast_base_ft.pt")
 REC_CKPT = os.path.join(MODEL_DIR, "rec_crnn_mobilenet_v3_large_ft.pt")
+
+
+def model_files(model_root: str | None = None) -> dict[str, str]:
+    """Path of every model file the OCR stages look for under model_root (default MODEL_ROOT).
+
+    detector / recogniser: fine-tuned docTR checkpoints (optional: a missing one means docTR's pretrained
+    weights); orientation, scriptclf (printed / handwritten routing), handwriting (a Hugging Face model
+    folder): the v2 checkpoints; scanner_real, scanner_synthetic: the page scanner's models (optional:
+    without them the scanner package's own are used). Nothing is checked or loaded here."""
+    root = os.path.abspath(model_root) if model_root else MODEL_ROOT
+    ocr_dir, ckpt = os.path.join(root, "models", "ocr"), os.path.join(root, "checkpoints")
+    return {"detector": os.path.join(ocr_dir, os.path.basename(DET_CKPT)),
+            "recogniser": os.path.join(ocr_dir, os.path.basename(REC_CKPT)),
+            "orientation": os.path.join(ckpt, "orientation_v1", "orientation.pt"),
+            "scriptclf": os.path.join(ckpt, "scriptclf_v1", "scriptclf.pt"),
+            "handwriting": os.path.join(ckpt, "handwriting_v1"),
+            "scanner_real": os.path.join(root, "models", "scanner_real.joblib"),
+            "scanner_synthetic": os.path.join(root, "models", "scanner.joblib")}
 
 
 def load_pages(dataset: str, split: str) -> list[dict]:

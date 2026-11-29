@@ -814,7 +814,8 @@ def test_upload_matches_direct_scanner_run_with_the_same_settings(client, monkey
             assert a[k] == d[k], (k, a, d)
     assert body["preprocessing"]["quarter_turns"] == direct["preprocessing"]["quarter_turns"]
     assert body["preprocessing"]["deskew_degrees"] == direct["preprocessing"]["deskew_degrees"]
-    assert body["preprocessing"]["deskew_applied"] == (deskew_flag == "1")
+    # applied only when deskew was asked for and actually straightened the page (a non-zero angle)
+    assert body["preprocessing"]["deskew_applied"] == (deskew_flag == "1" and direct["preprocessing"]["deskew_degrees"] != 0)
     # the routed line took the handwriting reading in both; the lost dose and the routed line are flagged
     assert body["lines"][1]["text"] == "Ramipril 2.5 mg" and body["lines"][1]["script"] == "handwritten"
     assert [ln["confirm_numbers"] for ln in body["lines"]] == [False, True, True, False]
@@ -830,3 +831,98 @@ def test_the_app_request_runs_without_the_page_scanner_stage(client, monkeypatch
     assert post(client, _upload(Image.new("RGB", (240, 140), "white"))).status_code == 200
     assert s.ocr.seen[-1]["use_scanner"] is False
     assert s.ocr.use_scanner is False and s.do_deskew is False  # put back after the request
+
+
+# ---------------------------------------------------------------- after the second review
+
+def test_models_are_loaded_and_run_on_one_worker_thread(client, monkeypatch):
+    """PyTorch keeps a thread pool (and memory) per calling thread, so every load and read must happen on
+    the one model thread, whichever server thread took the request."""
+    seen = []
+
+    class Recording(FakePipeline):
+        def __init__(self):
+            super().__init__()
+            seen.append(("load", threading.get_ident()))
+
+        def run(self, image):
+            seen.append(("run", threading.get_ident()))
+            return super().run(image)
+
+    v1_ready(monkeypatch)
+    monkeypatch.setattr(api, "v2_problem", lambda: "no v2 here")
+    monkeypatch.setattr(api, "_load_v1", Recording)
+    page = Image.new("RGB", (40, 30), "white")
+    callers = []
+
+    def call():
+        callers.append(threading.get_ident())
+        api.read_page(page)
+
+    threads = [threading.Thread(target=call) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert post(client, png_bytes()).status_code == 200  # and through the endpoint
+    assert [k for k, _ in seen] == ["load"] + ["run"] * 5
+    workers = {ident for _, ident in seen}
+    assert len(workers) == 1 and not workers & set(callers) and threading.get_ident() not in workers
+
+
+def test_errors_on_the_worker_thread_reach_the_caller(client, monkeypatch, unavailable_loaders):
+    r = post(client, png_bytes())
+    assert r.status_code == 503 and "could not be loaded" in r.get_json()["error"]
+
+
+def test_a_decompression_bomb_is_too_many_pixels(client, monkeypatch):
+    """11000 x 11000 is under MAX_SIDE but above Pillow's own limit, which trips while the header is read."""
+    monkeypatch.setattr(api, "_pipeline", FakePipeline())
+    buf = io.BytesIO()
+    Image.new("1", (11000, 11000), 1).save(buf, "PNG")
+    r = post(client, buf.getvalue())
+    assert r.status_code == 400 and r.get_json()["error"] == "image has too many pixels"
+
+
+@pytest.mark.parametrize("pixels", [3000, 1000])  # 4800 px: above the limit (warning), above twice it (error)
+def test_pillows_pixel_limit_is_too_many_pixels(client, monkeypatch, pixels):
+    monkeypatch.setattr(api, "_pipeline", FakePipeline())
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", pixels)
+    r = post(client, png_bytes())
+    assert r.status_code == 400 and r.get_json()["error"] == "image has too many pixels"
+
+
+def test_deskew_is_applied_only_when_the_page_was_turned(client, monkeypatch):
+    class Straight(FakeScanner):
+        def run(self, image):
+            res = super().run(image)
+            res["preprocessing"]["deskew_degrees"] = 0.0  # deskew ran and found nothing to straighten
+            return res
+
+    monkeypatch.setattr(api, "_pipeline", Straight())
+    pre = post(client, png_bytes(), deskew="1").get_json()["preprocessing"]
+    assert pre["deskew_requested"] is True and pre["deskew_applied"] is False and pre["deskew_degrees"] == 0.0
+
+
+def test_file_size_of_a_stream_that_cannot_seek_keeps_the_bytes():
+    class NoSeek(io.RawIOBase):
+        def __init__(self, data):
+            self.inner = io.BytesIO(data)
+
+        def readable(self):
+            return True
+
+        def readinto(self, b):
+            return self.inner.readinto(b)
+
+        def seekable(self):
+            return False
+
+        def tell(self):
+            raise OSError("not seekable")
+
+    from werkzeug.datastructures import FileStorage
+    data = png_bytes()
+    f = FileStorage(NoSeek(data), "page.png")
+    assert api._file_size(f) == len(data)
+    assert f.stream.read() == data  # still there for the caller

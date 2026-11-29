@@ -123,6 +123,7 @@ def _err(msg: str, code: int):
 
 
 def _file_size(f) -> int:
+    """Size of the uploaded file in bytes; the stream is left where it was."""
     stream = f.stream
     try:
         pos = stream.tell()
@@ -130,8 +131,10 @@ def _file_size(f) -> int:
         n = stream.tell()
         stream.seek(pos)
         return n
-    except (AttributeError, OSError):
-        return len(f.read())
+    except (AttributeError, OSError):  # a stream that cannot seek: read it, and keep the bytes for the caller
+        data = f.read(MAX_BYTES + 1)
+        f.stream = io.BytesIO(data)
+        return len(data)
 
 
 @scan_bp.before_app_request
@@ -186,7 +189,9 @@ def scan_route():
                 im.draft("RGB", (WORK_SIDE, WORK_SIDE))  # fast JPEG downscale while decoding
             im = ImageOps.exif_transpose(im)
             im = to_rgb8(im)
-    except (UnidentifiedImageError, Image.DecompressionBombError, Image.DecompressionBombWarning):
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning):  # Pillow's own pixel limit
+        return _err("image has too many pixels", 400)
+    except UnidentifiedImageError:
         return _err("file is not a readable image", 400)
     except Exception:  # truncated or malformed files, broken EXIF
         return _err("file is not a readable image", 400)
